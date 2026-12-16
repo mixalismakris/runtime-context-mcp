@@ -1,0 +1,16 @@
+node_modules/
+.idea/
+
+/.forge/
+
+# Secrets and local credentials
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+*credentials*
+*token*
+
+# Local backup files
+*.bak*

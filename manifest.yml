@@ -1,0 +1,129 @@
+modules:
+  rovo:mcp:
+    - key: runtime-context-mcp
+      name: Runtime Context MCP
+      tools:
+        - summarize-change-volume
+        - get-recent-activity
+        - find-stalled-work
+        - get-issue-timeline
+  action:
+    - key: summarize-change-volume
+      name: Summarize change volume
+      function: volume
+      actionVerb: GET
+      description: >
+        Numbers only, tiny response: issues created, updated, resolved, reassigned and moved into each status in a Jira project over the last N days. Call this first, then drill down with get-recent-activity or find-stalled-work.
+      inputs:
+        project:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project (space) key, for example PLAT.
+        days:
+          title: Days
+          type: integer
+          required: false
+          description: Look-back window in days. Default 7, max 90.
+    - key: get-recent-activity
+      name: Get recent activity
+      function: activity
+      actionVerb: GET
+      description: >
+        What moved in a Jira project in the last N hours: the actual field changes per issue (status from/to, reassignments), who and when. Returns totals plus at most `limit` issues and says when the list is truncated.
+      inputs:
+        project:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project (space) key, for example PLAT.
+        assignee:
+          title: Assignee
+          type: string
+          required: false
+          description: Only issues currently assigned to this person. Display name, for example "Jennifer Evans", or the word "unassigned".
+        hours:
+          title: Hours
+          type: integer
+          required: false
+          description: Look-back window in hours. Default 24, max 720.
+        limit:
+          title: Limit
+          type: integer
+          required: false
+          description: Maximum number of issues to return in detail. Default 10, max 25.
+    - key: find-stalled-work
+      name: Find stalled work
+      function: stalled
+      actionVerb: GET
+      description: >
+        In-progress Jira issues whose status has not changed for at least `minDays` days, with exactly how long each is stuck, in which status and who holds it. Computed from the changelog. Totals by age plus at most `limit` issues.
+      inputs:
+        project:
+          title: Project key
+          type: string
+          required: true
+          description: Jira project (space) key, for example PLAT.
+        assignee:
+          title: Assignee
+          type: string
+          required: false
+          description: Only issues currently assigned to this person. Display name, for example "Jennifer Evans", or the word "unassigned".
+        minDays:
+          title: Minimum days stuck
+          type: integer
+          required: false
+          description: Only issues whose status has not changed for at least this many days. Default 5.
+        maxDays:
+          title: Maximum days stuck
+          type: integer
+          required: false
+          description: Optional upper bound, to focus on recently stalled work and skip long-abandoned issues, for example 30.
+        limit:
+          title: Limit
+          type: integer
+          required: false
+          description: Maximum number of issues to return in detail. Default 10, max 25.
+    - key: get-issue-timeline
+      name: Get issue timeline
+      function: timeline
+      actionVerb: GET
+      description: >
+        History of ONE Jira issue: each status transition with time spent in each status, reassignments and latest comments. Use to explain why an issue is late or where it got stuck. A plain issue read has no durations.
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: true
+          description: The Jira issue key, for example PLAT-33508.
+        maxComments:
+          title: Max comments
+          type: integer
+          required: false
+          description: How many of the most recent comments to include. Default 5, max 20.
+  function:
+    - key: volume
+      handler: index.summarizeChangeVolume
+    - key: activity
+      handler: index.getRecentActivity
+    - key: stalled
+      handler: index.findStalledWork
+    - key: timeline
+      handler: index.getIssueTimeline
+permissions:
+  scopes:
+    - read:jira-work
+    - read:jira-user
+app:
+  rovo:
+    tag: rtctx
+    description: Live state of Jira work for AI agents - what moved, what is stuck, and for how long
+    keywords:
+      - jira-activity
+      - stalled-work
+      - issue-timeline
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/88d6b850-2f2c-46fd-aa93-ef22f9a8a407
