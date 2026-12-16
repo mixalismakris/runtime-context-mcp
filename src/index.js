@@ -19,10 +19,20 @@ class InputError extends Error {}
 
 // An expected failure that carries its own advice for the agent: `message`
 // becomes `error` (what was wrong) and `hint` says what to try next.
+// `code` is the only part that is logged: messages can contain names or Jira data.
 class ToolError extends Error {
-  constructor(message, hint) {
+  constructor(message, hint, code = 'tool_error') {
     super(message);
     this.hint = hint;
+    this.code = code;
+  }
+}
+
+// An unexpected Jira answer (401, 403, 429, 5xx). Again, only `code` is logged.
+class JiraError extends Error {
+  constructor(status, text) {
+    super(`Jira ${status}: ${text.slice(0, 300)}`);
+    this.code = `jira_${status}`;
   }
 }
 
@@ -48,15 +58,17 @@ const jqlString = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"
 
 // ---------- Jira helpers ------------------------------------------------------
 
-// Jira answers 404 both for "does not exist" and "the app may not see it", so the
-// messages below always mention both possibilities.
+// "Does not exist" and "you may not see it" deliberately share one message, so that the
+// answer never reveals that a hidden project or issue exists.
 const unknownProject = (key) => new ToolError(
-  `Project "${key}" was not found, or this app has no permission to see it.`,
-  'Check the project key: it is the part before the dash in an issue key (PLAT in PLAT-123), not the project name. Then call again.'
+  `You don't have access to project ${key}.`,
+  'The project may also not exist. Check the project key: it is the part before the dash in an issue key (PLAT in PLAT-123), not the project name. If it is correct, ask a Jira admin for the Browse Projects permission.',
+  'project_no_access'
 );
 const unknownIssue = (key) => new ToolError(
-  `Issue "${key}" was not found, or this app has no permission to see it.`,
-  'Check the issue key for typos; the issue may also have been deleted. Call get-recent-activity or find-stalled-work on the project to find valid keys.'
+  `Issue "${key}" was not found, or you have no access to it.`,
+  'Check the issue key for typos; the issue may also have been deleted. Call get-recent-activity or find-stalled-work on the project to find valid keys.',
+  'issue_not_found_or_no_access'
 );
 
 // Turns a failed Jira response into an Error the agent can act on.
@@ -65,7 +77,7 @@ const unknownIssue = (key) => new ToolError(
 async function jiraError(res, notFound) {
   const text = await res.text();
   if (res.status === 404 && notFound) return notFound;
-  if (res.status !== 400 && res.status !== 404) return new Error(`Jira ${res.status}: ${text.slice(0, 300)}`);
+  if (res.status !== 400 && res.status !== 404) return new JiraError(res.status, text);
 
   // Jira normally sends { errorMessages: [...], errors: { field: message } }.
   let reasons = [];
@@ -78,7 +90,8 @@ async function jiraError(res, notFound) {
   const reason = clip(reasons.join(' '), 300) || 'no reason given';
   return new ToolError(
     `Jira rejected the request (${res.status === 404 ? 'not found' : 'bad request'}): ${reason}`,
-    'Check the inputs against the reason in `error`, correct them and call again. Retrying with the same inputs will not help.'
+    'Check the inputs against the reason in `error`, correct them and call again. Retrying with the same inputs will not help.',
+    `jira_${res.status}`
   );
 }
 
@@ -90,7 +103,8 @@ async function jqlPost(r, body) {
     if (!(e instanceof ToolError)) throw e;
     throw new ToolError(
       `Invalid JQL. ${e.message}. Query: ${body.jql}`,
-      'The tool builds this query from your inputs. Check `project` (and `assignee`, if you set it), correct the value named in `error` and call again.'
+      'The tool builds this query from your inputs. Check `project` (and `assignee`, if you set it), correct the value named in `error` and call again.',
+      'invalid_jql'
     );
   }
 }
@@ -132,10 +146,99 @@ async function search(jql, fields, max) {
   return issues.slice(0, max);
 }
 
-// JQL search does NOT fail for an unknown project: it returns zero issues. Call this
-// when a search comes back empty, so a mistyped key is not reported as "no work found".
-async function assertProjectExists(key) {
-  await jiraGet(route`/rest/api/3/project/${key}`, unknownProject(key));
+// ---------- access check ---------------------------------------------------------
+// All reads run as the app (asApp), which can see more than the person calling the tool.
+// So before returning anything we ask Jira whether the CALLER may browse it.
+// asUser() would be simpler, but Atlassian documents it as unreliable for external MCP
+// clients, and permissions/check with asApp() is refused for Forge apps (403).
+
+const MAX_PARALLEL_CHECKS = 5;
+const ISSUE_CHECK_TIMEOUT_MS = 3000; // 6 batches at most, so this stays below Forge's function limit
+
+// The caller comes only from the context Forge passes as the second argument. The payload
+// is filled in by an LLM, so an account ID found there must never be trusted.
+function callerId(context) {
+  const accountId = context?.principal?.accountId;
+  if (typeof accountId !== 'string' || !accountId) {
+    throw new ToolError(
+      'Could not identify the Jira user making this call, so access cannot be checked. Nothing was read.',
+      'Reconnect the MCP client and sign in with an Atlassian account, then call again.',
+      'caller_missing'
+    );
+  }
+  return accountId;
+}
+
+// Asks Jira whether the caller can browse one project or issue. Returns the caller's user
+// object if so, otherwise null. Access is granted ONLY by a 200 that lists this exact account:
+//   200 without the account -> no access
+//   400 -> Jira does not know the account; 404 -> no such project or issue
+//   anything else -> we cannot tell: throws, and the caller of this function decides
+async function browsingUser(path, accountId) {
+  let status;
+  try {
+    const res = await api.asApp().requestJira(path, { headers: { Accept: 'application/json' } });
+    status = res.status;
+    if (status === 400 || status === 404) return null;
+    if (status === 200) {
+      const users = await res.json();
+      if (Array.isArray(users)) return users.find((u) => u.accountId === accountId) ?? null;
+    }
+  } catch {
+    // Network failure or unreadable body: handled below like any other unclear answer.
+  }
+  throw new ToolError(
+    `Could not verify your access in Jira (${status ? `status ${status}` : 'no response'}), so no data is returned.`,
+    status === 429 ? 'Jira is rate limiting. Wait a minute and call again, with a smaller `limit` if possible.' : 'Wait a moment and call again.',
+    `access_check_failed_${status ?? 'no_response'}`
+  );
+}
+
+const browseProject = (accountId, key) =>
+  browsingUser(route`/rest/api/3/user/viewissue/search?accountId=${accountId}&projectKey=${key}`, accountId);
+const browseIssue = (accountId, key) =>
+  browsingUser(route`/rest/api/3/user/viewissue/search?accountId=${accountId}&issueKey=${key}`, accountId);
+
+// Project gate. Must be the first Jira call of every project tool, because it also protects
+// the totals. Returns what the rest of the tool needs to know about the caller.
+async function requireProject(context, key) {
+  const accountId = callerId(context);
+  const user = await browseProject(accountId, key);
+  if (!user) throw unknownProject(key);
+  return { accountId, name: user.displayName || 'caller' };
+}
+
+// True only if Jira clearly confirms that the caller may browse this issue. An unclear
+// answer (timeout, 5xx, unexpected shape) counts as "no", so one slow or failing check
+// hides one issue instead of refusing the whole tool call.
+async function canBrowseIssue(accountId, key) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new ToolError('Access check timed out.', 'Call again.', 'access_check_timeout')),
+      ISSUE_CHECK_TIMEOUT_MS
+    );
+  });
+  try {
+    return Boolean(await Promise.race([browseIssue(accountId, key), timeout]));
+  } catch (e) {
+    console.warn(`issue hidden: ${e.code ?? e.name}`); // no issue key, no message
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Keeps only the issues the caller may browse (issue security can hide single issues in a
+// project they can otherwise see). Runs in batches, so at most 5 checks are in flight.
+async function visibleIssues(accountId, issues) {
+  const visible = [];
+  for (let i = 0; i < issues.length; i += MAX_PARALLEL_CHECKS) {
+    const batch = issues.slice(i, i + MAX_PARALLEL_CHECKS);
+    const allowed = await Promise.all(batch.map((issue) => canBrowseIssue(accountId, issue.key)));
+    visible.push(...batch.filter((_, n) => allowed[n]));
+  }
+  return visible;
 }
 
 // ---------- assignee filter -----------------------------------------------------
@@ -175,7 +278,8 @@ async function assigneeFilter(v) {
   if (matches.length > 1) {
     throw new ToolError(
       `Assignee "${name}" matches several users: ${candidateList(matches)}.`,
-      'Call again with the exact full display name of one candidate. If the names are identical, use the email address instead.'
+      'Call again with the exact full display name of one candidate. If the names are identical, use the email address instead.',
+      'assignee_ambiguous'
     );
   }
 
@@ -186,7 +290,8 @@ async function assigneeFilter(v) {
     `No active Jira user matches assignee "${name}".${similar.length ? ` Similar users: ${candidateList(similar)}.` : ' No similar users found.'}`,
     similar.length
       ? 'Call again with the exact display name of one of the similar users, or "unassigned", or omit `assignee`.'
-      : 'Check the spelling and start with the first name, use "unassigned", or omit `assignee` to see who holds the work.'
+      : 'Check the spelling and start with the first name, use "unassigned", or omit `assignee` to see who holds the work.',
+    'assignee_not_found'
   );
 }
 
@@ -239,8 +344,10 @@ function human(ms) {
 }
 const days1 = (ms) => Math.round((ms / DAY) * 10) / 10;
 
-function contract({ summary, items, total, hints }) {
-  const truncated = total > items.length;
+// `hidden` = issues removed by the access check. They are not "truncated": narrowing the
+// query would not bring them back.
+function contract({ summary, items, total, hints, hidden = 0 }) {
+  const truncated = total > items.length + hidden;
   return {
     summary,
     items,
@@ -251,18 +358,35 @@ function contract({ summary, items, total, hints }) {
   };
 }
 
-// Wraps a handler: logs input, turns errors into a readable result for the agent.
-const tool = (name, fn) => async (payload) => {
-  console.log(`${name} ${JSON.stringify(payload)}`);
+// What may be logged about the inputs. `assignee` is a person's name or email address, so
+// only the fact that a filter was used is recorded.
+function loggable(input) {
+  const { assignee, ...rest } = input;
+  return JSON.stringify(assignee ? { ...rest, assignee: '(set)' } : rest);
+}
+
+// Wraps a handler. `parse` validates the raw payload, `run` does the work with the clean
+// input. Forge calls every function with (payload, context).
+// Logs hold the tool name, the validated inputs and an error code. Never log `e.message`:
+// it can contain names, account IDs or Jira data.
+const tool = (name, parse, run) => async (payload, context) => {
   try {
-    return await fn(payload || {});
+    const input = parse(payload || {});
+    console.log(`${name} ${loggable(input)}`);
+    return await run(input, context);
   } catch (e) {
-    console.error(`${name} failed: ${e.stack || e}`);
-    if (e instanceof ToolError) return { error: e.message, hint: e.hint };
-    return {
-      error: e.message,
-      hint: e instanceof InputError ? 'Fix the input and call again.' : 'Jira request failed; try a smaller window or retry.',
-    };
+    if (e instanceof InputError) {
+      console.warn(`${name} failed: invalid_input`);
+      return { error: e.message, hint: 'Fix the input and call again.' };
+    }
+    if (e instanceof ToolError) {
+      console.warn(`${name} failed: ${e.code}`);
+      return { error: e.message, hint: e.hint };
+    }
+    // Unexpected: keep the code locations for debugging, but not the message.
+    const frames = String(e.stack || '').split('\n').filter((line) => /^\s+at /.test(line)).slice(0, 5).join('\n');
+    console.error(`${name} failed: ${e.code ?? e.name}\n${frames}`);
+    return { error: e.message, hint: 'Jira request failed; try a smaller window or retry.' };
   }
 };
 
@@ -283,9 +407,11 @@ const clip = (s, n) => {
 // 1. summarize-change-volume — numbers only
 // ===========================================================================
 
-export const summarizeChangeVolume = tool('summarize-change-volume', async (p) => {
-  const project = projectKey(p.project);
-  const days = int(p.days, 7, 1, 90);
+export const summarizeChangeVolume = tool('summarize-change-volume', (p) => ({
+  project: projectKey(p.project),
+  days: int(p.days, 7, 1, 90),
+}), async ({ project, days }, context) => {
+  const caller = await requireProject(context, project);
   const P = `project = ${jqlString(project)}`;
   const W = `-${days}d`;
 
@@ -322,6 +448,8 @@ export const summarizeChangeVolume = tool('summarize-change-volume', async (p) =
       open_now: openNow,
       in_progress_now: inProgressNow,
       note: 'Counts are issues, not events. Approximate counts can lag a few seconds behind live data.',
+      access_check: `project checked for ${caller.name}`,
+      hidden_items: 0, // this tool never returns single issues
     },
     items: [],
     total: 0,
@@ -335,16 +463,19 @@ export const summarizeChangeVolume = tool('summarize-change-volume', async (p) =
 
 const TRACKED = new Set(['status', 'assignee', 'resolution', 'priority', 'Sprint', 'IssueParentAssociation']);
 
-export const getRecentActivity = tool('get-recent-activity', async (p) => {
-  const project = projectKey(p.project);
-  const hours = int(p.hours, 24, 1, 720);
-  const limit = int(p.limit, 10, 1, 25);
-  const assignee = await assigneeFilter(p.assignee);
+export const getRecentActivity = tool('get-recent-activity', (p) => ({
+  project: projectKey(p.project),
+  hours: int(p.hours, 24, 1, 720),
+  limit: int(p.limit, 10, 1, 25),
+  assignee: p.assignee,
+}), async ({ project, hours, limit, assignee: assigneeInput }, context) => {
+  const caller = await requireProject(context, project);
+  const assignee = await assigneeFilter(assigneeInput);
   const P = `project = ${jqlString(project)}${assignee.clause}`;
   const W = `-${hours}h`;
   const since = Date.now() - hours * HOUR;
 
-  const [total, created, statusChanged, reassigned, issues] = await Promise.all([
+  const [total, created, statusChanged, reassigned, found] = await Promise.all([
     count(`${P} AND updated >= ${W}`),
     count(`${P} AND created >= ${W}`),
     count(`${P} AND status CHANGED AFTER ${W}`),
@@ -352,7 +483,9 @@ export const getRecentActivity = tool('get-recent-activity', async (p) => {
     search(`${P} AND updated >= ${W} ORDER BY updated DESC`, ['summary', 'status', 'assignee', 'updated'], limit),
   ]);
 
-  if (total === 0 && !issues.length) await assertProjectExists(project);
+  // Filter before reading changelogs, so nothing is fetched for hidden issues.
+  const issues = await visibleIssues(caller.accountId, found);
+  const hidden = found.length - issues.length;
 
   const logs = issues.length ? await bulkChangelogs(issues.map((i) => i.id)) : new Map();
   const changeTypes = {};
@@ -396,10 +529,13 @@ export const getRecentActivity = tool('get-recent-activity', async (p) => {
       issues_with_status_change: statusChanged,
       issues_reassigned: reassigned,
       change_types_in_returned_items: changeTypes,
+      access_check: `project + returned issues checked for ${caller.name}`,
+      hidden_items: hidden,
       note: total === 0 ? `Nothing changed in this window. Try a larger \`hours\`${assignee.label ? ' or omit `assignee`' : ''}.` : undefined,
     },
     items,
     total,
+    hidden,
     hints: [
       `reduce \`hours\` (currently ${hours})`,
       ...(assignee.label ? [] : ['filter by `assignee`']), // pointless advice if already filtered
@@ -415,12 +551,18 @@ export const getRecentActivity = tool('get-recent-activity', async (p) => {
 
 const MAX_SCAN = 300;
 
-export const findStalledWork = tool('find-stalled-work', async (p) => {
-  const project = projectKey(p.project);
+export const findStalledWork = tool('find-stalled-work', (p) => {
   const minDays = int(p.minDays, 5, 1, 3650);
-  const maxDays = p.maxDays == null || p.maxDays === '' ? null : int(p.maxDays, null, minDays, 36500);
-  const limit = int(p.limit, 10, 1, 25);
-  const assignee = await assigneeFilter(p.assignee);
+  return {
+    project: projectKey(p.project),
+    minDays,
+    maxDays: p.maxDays == null || p.maxDays === '' ? null : int(p.maxDays, null, minDays, 36500),
+    limit: int(p.limit, 10, 1, 25),
+    assignee: p.assignee,
+  };
+}, async ({ project, minDays, maxDays, limit, assignee: assigneeInput }, context) => {
+  const caller = await requireProject(context, project);
+  const assignee = await assigneeFilter(assigneeInput);
   const jql = `project = ${jqlString(project)} AND statusCategory = "In Progress"${assignee.clause}`;
 
   const [inProgress, candidates] = await Promise.all([
@@ -428,13 +570,11 @@ export const findStalledWork = tool('find-stalled-work', async (p) => {
     search(`${jql} ORDER BY updated ASC`, ['summary', 'status', 'assignee', 'created', 'updated'], MAX_SCAN),
   ]);
 
-  if (inProgress === 0 && !candidates.length) await assertProjectExists(project);
-
   let logs;
   try {
     logs = await bulkChangelogs(candidates.map((i) => i.id), ['status']);
   } catch (e) {
-    console.warn(`fieldIds filter rejected, retrying unfiltered: ${e.message}`);
+    console.warn(`find-stalled-work: fieldIds filter rejected (${e.code ?? e.name}), retrying unfiltered`);
     logs = await bulkChangelogs(candidates.map((i) => i.id));
   }
 
@@ -463,6 +603,16 @@ export const findStalledWork = tool('find-stalled-work', async (p) => {
   }
   stalled.sort((a, b) => b.stuck_days - a.stuck_days);
 
+  // Every issue we are about to name is checked one by one: the returned items plus the
+  // least stuck issue, which is usually outside them. The totals below are covered by the
+  // project gate. `hidden` counts only missing items, not a hidden least stuck issue.
+  const top = stalled.slice(0, limit);
+  const least = stalled[stalled.length - 1];
+  const toCheck = stalled.length > top.length ? [...top, least] : top;
+  const visible = new Set(await visibleIssues(caller.accountId, toCheck));
+  const items = top.filter((s) => visible.has(s));
+  const hidden = top.length - items.length;
+
   const buckets = { '<14d': 0, '14-30d': 0, '30-90d': 0, '>90d': 0 };
   const byAssignee = {};
   for (const s of stalled) {
@@ -484,13 +634,17 @@ export const findStalledWork = tool('find-stalled-work', async (p) => {
       note: stalled.length === 0 ? `No in-progress issue has been stuck ${minDays}${maxDays != null ? `-${maxDays}` : '+'} days. Try a lower \`minDays\` or no \`maxDays\`${assignee.label ? ', or omit `assignee`' : ''}.` : undefined,
       stalled_by_age: buckets,
       stalled_by_assignee: byAssignee,
-      // Shortest stall in the full result (may be outside `items`). Not "recent" unless stuck_days is small.
-      least_stuck: stalled.length
-        ? { key: stalled[stalled.length - 1].key, stuck_days: stalled[stalled.length - 1].stuck_days }
+      // Shortest stall in the full result. Not "recent" unless stuck_days is small. The key is
+      // null if the caller may not see that issue, or if its access check was unclear.
+      least_stuck: least
+        ? { key: visible.has(least) ? least.key : null, stuck_days: least.stuck_days }
         : null,
+      access_check: `project + returned issues checked for ${caller.name}`,
+      hidden_items: hidden,
     },
-    items: stalled.slice(0, limit),
+    items,
     total: stalled.length,
+    hidden,
     hints: [
       maxDays == null ? 'set `maxDays` (e.g. 30) to focus on recently stalled work' : `lower \`maxDays\` (currently ${maxDays})`,
       `raise \`minDays\` (currently ${minDays})`,
@@ -504,9 +658,13 @@ export const findStalledWork = tool('find-stalled-work', async (p) => {
 // 4. get-issue-timeline — one issue, durations per status
 // ===========================================================================
 
-export const getIssueTimeline = tool('get-issue-timeline', async (p) => {
-  const key = issueKey(p.issueKey);
-  const maxComments = int(p.maxComments, 5, 0, 20);
+export const getIssueTimeline = tool('get-issue-timeline', (p) => ({
+  issueKey: issueKey(p.issueKey),
+  maxComments: int(p.maxComments, 5, 0, 20),
+}), async ({ issueKey: key, maxComments }, context) => {
+  // Same error as for a missing issue, so a hidden issue is not revealed.
+  const caller = await browseIssue(callerId(context), key);
+  if (!caller) throw unknownIssue(key);
 
   const [issue, comments] = await Promise.all([
     jiraGet(route`/rest/api/3/issue/${key}?fields=summary,status,assignee,created`, unknownIssue(key)),
@@ -560,7 +718,12 @@ export const getIssueTimeline = tool('get-issue-timeline', async (p) => {
   for (const s of segments) timeInStatus[s.status] = (timeInStatus[s.status] || 0) + (s.to - s.from);
   const current = segments[segments.length - 1];
 
-  for (const c of comments.comments || []) {
+  // Browsing an issue does not imply seeing every comment: some are restricted to a role or
+  // group. We read them as the app, so drop those rather than guess who may see them.
+  const fetchedComments = comments.comments || [];
+  const openComments = fetchedComments.filter((c) => !c.visibility);
+
+  for (const c of openComments) {
     events.push({
       at: iso(c.created),
       type: 'comment',
@@ -592,7 +755,11 @@ export const getIssueTimeline = tool('get-issue-timeline', async (p) => {
         duration: human(s.to - s.from),
         ongoing: !!s.ongoing,
       })),
-      comments_total: comments.total ?? (comments.comments || []).length,
+      comments_total: comments.total ?? fetchedComments.length,
+      // Among the latest `maxComments` comments; older ones are not read at all.
+      restricted_comments_hidden: fetchedComments.length - openComments.length,
+      access_check: `issue checked for ${caller.displayName || 'caller'}`,
+      hidden_items: 0, // a hidden issue is refused above, never partly returned
     },
     items: shown,
     total: events.length,
