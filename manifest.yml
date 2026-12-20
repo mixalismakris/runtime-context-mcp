@@ -19,7 +19,7 @@ modules:
           title: Project key
           type: string
           required: true
-          description: Jira project (space) key, for example PLAT.
+          description: Jira project (space) key, for example KAN.
         days:
           title: Days
           type: integer
@@ -36,7 +36,7 @@ modules:
           title: Project key
           type: string
           required: true
-          description: Jira project (space) key, for example PLAT.
+          description: Jira project (space) key, for example KAN.
         assignee:
           title: Assignee
           type: string
@@ -63,7 +63,7 @@ modules:
           title: Project key
           type: string
           required: true
-          description: Jira project (space) key, for example PLAT.
+          description: Jira project (space) key, for example KAN.
         assignee:
           title: Assignee
           type: string
@@ -95,7 +95,7 @@ modules:
           title: Issue key
           type: string
           required: true
-          description: The Jira issue key, for example PLAT-33508.
+          description: The Jira issue key, for example KAN-12.
         maxComments:
           title: Max comments
           type: integer

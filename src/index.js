@@ -38,13 +38,13 @@ class JiraError extends Error {
 
 function projectKey(v) {
   const p = String(v ?? '').trim().toUpperCase();
-  if (!PROJECT_RE.test(p)) throw new InputError(`Invalid project key "${v}". Expected something like PLAT.`);
+  if (!PROJECT_RE.test(p)) throw new InputError(`Invalid project key "${v}". Expected something like KAN.`);
   return p;
 }
 
 function issueKey(v) {
   const k = String(v ?? '').trim().toUpperCase();
-  if (!ISSUE_RE.test(k)) throw new InputError(`Invalid issue key "${v}". Expected something like PLAT-123.`);
+  if (!ISSUE_RE.test(k)) throw new InputError(`Invalid issue key "${v}". Expected something like KAN-12.`);
   return k;
 }
 
@@ -62,7 +62,7 @@ const jqlString = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"
 // answer never reveals that a hidden project or issue exists.
 const unknownProject = (key) => new ToolError(
   `You don't have access to project ${key}.`,
-  'The project may also not exist. Check the project key: it is the part before the dash in an issue key (PLAT in PLAT-123), not the project name. If it is correct, ask a Jira admin for the Browse Projects permission.',
+  'The project may also not exist. Check the project key: it is the part before the dash in an issue key (KAN in KAN-12), not the project name. If it is correct, ask a Jira admin for the Browse Projects permission.',
   'project_no_access'
 );
 const unknownIssue = (key) => new ToolError(
