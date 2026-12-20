@@ -1,6 +1,6 @@
 # Privacy Policy: Runtime Context MCP
 
-Last updated: 16 December 2026
+Last updated: 20 December 2026
 
 Runtime Context MCP is a read-only Atlassian Forge app. It uses two scopes, `read:jira-work` and `read:jira-user`. It runs entirely on Atlassian Forge infrastructure and makes no calls outside Atlassian.
 
@@ -21,7 +21,7 @@ The app writes the following to its Forge function logs:
 
 The app does not write account IDs, display names, email addresses or Jira content to its logs.
 
-Logs are kept by Atlassian under Forge's log retention.
+Logs are kept by Atlassian under Forge's log retention. New sites have Logs access and Analytics access enabled by default, so the developer can see those logs.
 
 ## Contact
 
