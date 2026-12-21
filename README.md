@@ -4,6 +4,8 @@
 
 Runtime Context MCP is an Atlassian Forge app that uses the `rovo:mcp` module to give AI agents the live state of Jira work: what moved, what is stuck, and for how long. It exposes four read-only tools. Every successful call returns the same compact shape, `{ summary, items, truncated, total_matched, narrowing_hints, generated_at }`: `summary` is always present, `items` is capped, and when `truncated` is true, `narrowing_hints` tells the agent how to narrow the query. Every failure returns `{ error, hint }`: what went wrong and what to try next.
 
+Demo video (3 min): https://youtu.be/rOcCW1YiY6s
+
 ## Tools
 
 | Tool (action key) | Inputs | Returns |
