@@ -43,6 +43,17 @@ You must be an admin of a Jira Cloud site. The installer only lists sites where 
    - "Why is \<KEY-1\> taking so long?"
    - "What happened in \<KEY\> in the last 24 hours?"
 
+## Agent skill
+
+[`skills/runtime-context/SKILL.md`](skills/runtime-context/SKILL.md) is an open-source agent skill ([MIT](LICENSE)) for this server. It tells an AI agent which tool to use for which question, in what order, and how to read the results without overstating them. It contains instructions only, so the MCP server must be installed and connected as described above.
+
+To use it with Claude Code, copy the folder into your personal skills directory from the root of this repository:
+
+```sh
+mkdir -p ~/.claude/skills
+cp -r skills/runtime-context ~/.claude/skills/
+```
+
 ## Access and privacy
 
 - **Every call is checked against the calling user.** The app asks Jira whether that user can browse the project, and checks each issue it returns. `get-issue-timeline` checks the issue directly.
